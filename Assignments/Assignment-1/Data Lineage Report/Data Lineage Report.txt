@@ -1,0 +1,153 @@
+# Data Lineage Report — Chicago Taxi Trips Pipeline (Bronze → Silver → Gold)
+
+## 1) Overview
+This report documents the end-to-end data lineage for a medallion-style pipeline built in Google Cloud Platform (GCP) using BigQuery and Great Expectations. The pipeline transforms raw public taxi trip records (Bronze) into cleaned analytical data (Silver) and then into a feature-ready, labeled dataset (Gold) suitable for machine learning.
+
+---
+
+## 2) Data Source and Limitations
+
+### Source
+**Primary source table:** `bigquery-public-data.chicago_taxi_trips.taxi_trips`  
+This public BigQuery dataset contains taxi trip-level records including timestamps, trip distance and duration, fare, tips, payment type, and location/provider fields.
+
+### Limitations
+- **Missing data:** Some fields may be null (e.g., community area, company), requiring null filtering or imputation.
+- **Invalid or noisy values:** Raw records can include unrealistic values (e.g., non-positive miles, duration, fare; negative tips).
+- **Selection bias:** Only trips captured by the reporting system appear in the dataset; it does not represent all transportation modes or non-reported trips.
+- **Time-dependent patterns:** Taxi behavior can change over time (seasonality, policy changes, economic conditions), which affects model generalization and requires time-aware splitting.
+
+---
+
+## 3) Bronze → Silver Transformations
+
+### Bronze definition
+The **Bronze** layer is the raw dataset (public BigQuery table) accessed without modifications, serving as the authoritative starting point for lineage.
+
+### Silver goals
+The **Silver** layer enforces baseline data integrity and relevance for modeling by filtering and cleaning.
+
+### Silver transformations applied
+- **Time filter:** Restrict trips to year **2023** to create a consistent modeling period.
+- **Payment filter:** Keep only `payment_type = 'Credit Card'` to ensure tip records are consistently available and comparable.
+- **Invalid row removal:**
+  - Remove rows with `trip_miles <= 0`
+  - Remove rows with `trip_seconds <= 0`
+  - Remove rows with `fare <= 0`
+  - Remove rows with `tips < 0`
+- **Critical field completeness:**
+  - Remove rows where `pickup_community_area IS NULL`
+  - Remove rows where `company IS NULL`
+
+### Output
+**Silver table:** `taxi_pipeline.silver_trips`  
+Result: a cleaned dataset with basic validity constraints and reduced missingness for downstream feature engineering.
+
+---
+
+## 4) Silver → Gold Feature Engineering
+
+### Gold goals
+The **Gold** layer creates a model-ready dataset by adding:
+- A **train/test split**
+- Engineered **features**
+- A supervised learning **label**
+
+### Train/Test split (leakage-safe)
+A **time-based split** is used:
+- `train` for trips prior to `2023-10-01`
+- `test` for trips on/after `2023-10-01`
+
+This mirrors real-world deployment where models train on past data and predict future outcomes.
+
+### Feature engineering
+The Gold dataset includes the following feature categories:
+
+1. **Lag feature**
+   - `prev_tip`: the previous trip’s tip for the same `company` ordered by trip timestamp  
+   Purpose: captures recent tipping behavior patterns within the same provider.
+
+2. **Rolling window feature**
+   - `rolling_avg_tip`: average tip over the last N trips for the same `company` ordered by timestamp  
+   Purpose: smooths short-term noise and encodes recent trend behavior.
+
+3. **Categorical encoding**
+   - `pickup_area_str`: `CAST(pickup_community_area AS STRING)`  
+   Purpose: ensures a consistent type for categorical modeling pipelines and downstream encoders.
+
+4. **Derived numerical features**
+   - `mph`: `trip_miles / (trip_seconds/60.0)`  
+     Purpose: approximates trip efficiency/speed.
+   - `fare_per_mile`: `fare / trip_miles`  
+     Purpose: captures pricing intensity and potential fare anomalies.
+
+### Label construction
+A binary label is defined:
+- `label_high_tip = 1` if `tips / fare > 0.20`, else `0`
+
+This creates a supervised target representing “high tip rate” trips.
+
+### Output
+**Gold table:** `taxi_pipeline.gold_trips`  
+Result: a feature-rich table containing split indicators, engineered features, and the supervised label.
+
+---
+
+## 5) Quality Checks and Protections (Great Expectations)
+
+Great Expectations (GX) validations are applied to detect and prevent invalid data from advancing to modeling.
+
+### Example validation categories implemented
+- **Null checks**
+  - Ensure key columns (e.g., fare, timestamps) are not null.
+- **Range/value checks**
+  - Ensure numeric fields fall within reasonable bounds (miles > 0, fare > 0, duration > 0).
+- **Uniqueness constraints**
+  - Ensure `unique_key` is unique (prevents duplicate rows that could bias training).
+- **Set membership checks**
+  - Ensure `split ∈ {train, test}`
+  - Ensure `label_high_tip ∈ {0,1}`
+- **Statistical sanity checks**
+  - Ensure row counts and unique value counts fall within expected ranges to catch sudden data volume shifts.
+
+### Protections provided
+- Stops or flags pipeline runs when data violates critical expectations.
+- Improves reproducibility by enforcing consistent constraints across runs.
+- Provides audit-ready HTML documentation (“Data Docs”) for validation evidence.
+
+---
+
+## 6) Ownership by Stage (Data Engineer vs Data Scientist)
+
+### Data Engineer ownership
+- Bronze ingestion/access patterns and permissions
+- Silver layer creation (cleaning, filtering, standardization)
+- BigQuery table management, scheduling, and operational reliability
+
+### Data Scientist ownership
+- Gold layer feature engineering (lag/rolling/derived features)
+- Label definition aligned to modeling objectives
+- Great Expectations suite design for ML readiness
+- Model training/evaluation methodology and iteration
+
+---
+
+## 7) Data Leakage Prevention
+
+### Leakage risks addressed
+- **Random splits:** can mix “future” observations into training data, inflating metrics.
+- **Global aggregates:** computing statistics over the full dataset can allow test-period information to influence training.
+- **Window functions without ordering:** could include future rows if not properly ordered.
+
+### Controls implemented
+- **Time-based split** ensures training uses only records that occur before the test period.
+- **Ordered window functions** use `ORDER BY trip_start_timestamp` to ensure lag/rolling computations are aligned temporally.
+- **No full-dataset aggregate features** are used that would incorporate future information into training features.
+
+### Result
+Model evaluation is more realistic and reflects production usage where only past data is available at prediction time.
+
+---
+
+## 8) Conclusion
+This pipeline demonstrates traceable, medallion-architecture lineage from public raw data through cleaning, feature engineering, labeling, and validation. The process includes explicit data quality checks and leakage controls, producing a reliable Gold dataset designed for machine learning workflows and repeatable evaluation.
